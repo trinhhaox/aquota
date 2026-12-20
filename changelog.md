@@ -1,5 +1,18 @@
 # Changelog - Aquota
 
+## [2.2.6] - 2026-12-21
+
+### Hiển thị đúng hạn mức tuần của Antigravity
+- **Sửa lỗi báo Claude & GPT còn 100% dù đã hết hạn mức tuần:** Aquota lấy hạn mức từ `RetrieveUserQuotaSummary` (cùng nguồn với bảng Usage của IDE), hiện riêng hạn mức tuần và 5 giờ cho từng nhóm model. Khi đã hết hạn mức tuần, khung 5 giờ hiện `N/A`.
+- **Thanh trạng thái và thông báo:** Antigravity luôn hiện khung thấp nhất trong hai khung. IDE bản cũ không có nguồn này vẫn dùng dữ liệu theo model.
+- **Sửa lỗi mất kết nối sau khi IDE khởi động lại server:** Aquota tự dò lại cổng mới thay vì báo Offline tới khi tải lại cửa sổ.
+
+## [2.2.5] - 2026-11-25
+
+### Hỗ trợ phát hiện Antigravity Daemon Hub mới (Antigravity IDE 1.107+)
+- **Tự động đọc thông tin kết nối daemon hub (`hub_*.json`):** Trong các phiên bản Antigravity IDE mới (1.107+), cờ bảo mật không còn truyền `--csrf_token` qua dòng lệnh tiến trình. Aquota tự động quét và kết nối thông qua file daemon `~/.gemini/antigravity/daemon/hub_*.json`, khôi phục 100% hiển thị quota Antigravity IDE mà không cần cấu hình thủ công.
+- **Duy trì cơ chế dự phòng:** Giữ nguyên khả năng dò tiến trình cũ cho các phiên bản IDE trước và cấu hình cắm ngoài `sqm.antigravity.command`.
+
 ## [2.2.4] - 2026-11-25
 
 ### Nguồn dữ liệu Antigravity tùy chỉnh & Hiển thị trạng thái Offline rõ ràng

@@ -267,11 +267,11 @@ function buildTooltipSVG(data: DashboardData): string {
                 // Informational row (e.g. Active Model, Offline, Unavailable)
                 const infoHeight = 24;
                 const val = q.displayValue || '';
-                const valColor = val === 'Unavailable' || val.startsWith('Offline')
+                const valColor = val === 'Unavailable' || val === 'N/A' || val.startsWith('Offline')
                     ? '#94A3B8'
                     : (val.startsWith('Error') ? '#F59E0B' : '#69F0AE');
                 contentHtml += `<rect x="${padding}" y="${currentY}" width="${width - padding * 2}" height="${infoHeight - 4}" rx="5" fill="#FFFFFF" fill-opacity="0.03" stroke="#FFFFFF" stroke-opacity="0.04" stroke-width="0.8"/>`;
-                contentHtml += `<text x="${padding + 8}" y="${currentY + 13.5}" font-family="system-ui, -apple-system, sans-serif" font-size="9" font-weight="600" fill="#94A3B8">${escapeXml(cleanName)}</text>`;
+                contentHtml += `<text x="${padding + 8}" y="${currentY + 13.5}" font-family="system-ui, -apple-system, sans-serif" font-size="9" font-weight="600" fill="#94A3B8">${escapeXml(cleanName.replace(/ Session \(5h\)$/, ' · 5h'))}</text>`;
                 contentHtml += `<text x="${width - padding - 8}" y="${currentY + 13.5}" text-anchor="end" font-family="ui-monospace, SFMono-Regular, monospace" font-size="9.5" font-weight="700" fill="${valColor}">${escapeXml(val)}</text>`;
                 currentY += infoHeight;
             } else {
@@ -284,16 +284,22 @@ function buildTooltipSVG(data: DashboardData): string {
                 let displayName = cleanName;
                 let subLabel = q.style && q.style !== 'fluid' ? q.style : '';
 
-                if (displayName.includes('Session')) {
+                if (displayName.startsWith('Session')) {
                     displayName = 'Session';
                     if (!subLabel) subLabel = '5h window';
-                } else if (displayName.includes('Weekly')) {
+                } else if (displayName.startsWith('Weekly')) {
                     displayName = 'Weekly';
                     if (!subLabel) subLabel = '7d window';
                 } else if (displayName.endsWith('(7day)')) {
                     // Per-model weekly limit from Claude Code, e.g. "Opus (7day)"
                     displayName = displayName.replace(/\s*\(7day\)$/, '');
                     if (!subLabel) subLabel = '7d window';
+                } else if (displayName.endsWith(' Session (5h)')) {
+                    // Antigravity group limit, e.g. "Gemini Session (5h)"
+                    displayName = displayName.replace(/ Session \(5h\)$/, ' · 5h');
+                    if (!subLabel) subLabel = '5h window';
+                } else if (displayName.endsWith(' Weekly')) {
+                    displayName = displayName.replace(/ Weekly$/, ' · Weekly');
                 }
 
                 // Card background
@@ -329,7 +335,10 @@ function buildTooltipSVG(data: DashboardData): string {
     };
 
     if (data.antigravity?.quotas && data.antigravity.quotas.length > 0) {
-        const pooled = groupSharedPools(data.antigravity.quotas);
+        // Summary rows are already grouped; pooling would merge windows with equal values.
+        const pooled = data.antigravity.limitGroups?.length
+            ? data.antigravity.quotas
+            : groupSharedPools(data.antigravity.quotas);
         renderGroupSection("ANTIGRAVITY IDE", pooled, '#38BDF8');
     } else if (data.antigravity?.error) {
         renderGroupSection("ANTIGRAVITY IDE", [{
@@ -371,6 +380,9 @@ function refreshStatusBar() {
     const segments: StatusSegment[] = [];
     const period = vscode.workspace.getConfiguration('sqm').get<string>('statusBar.usagePeriod') || '5-hour';
 
+    const selectTightest = (quotasList: QuotaInfo[]): QuotaInfo | undefined =>
+        quotasList.length ? quotasList.reduce((a, b) => (b.remaining < a.remaining ? b : a)) : undefined;
+
     const selectQuota = (quotasList: QuotaInfo[]): QuotaInfo | undefined => {
         if (!quotasList || quotasList.length === 0) return undefined;
         if (period === '5-hour') {
@@ -380,13 +392,14 @@ function refreshStatusBar() {
             const sevenDay = quotasList.find(q => q.label.includes('7day') || q.label.includes('7-Day') || q.label.includes('Weekly'));
             if (sevenDay) return sevenDay;
         }
-        return quotasList.reduce((a, b) => (b.remaining < a.remaining ? b : a));
+        return selectTightest(quotasList);
     };
 
-    // 1. Antigravity IDE - Gemini Models
+    // 1. Antigravity IDE - Gemini Models. Always show the tightest window: a full
+    // 5-hour limit is unusable once the weekly one is exhausted.
     if (latestQuotaData.antigravity?.quotas) {
         const geminiQuotas = latestQuotaData.antigravity.quotas.filter(q => q.label.startsWith('Gemini') && isPercentQuota(q));
-        const targetGemini = selectQuota(geminiQuotas);
+        const targetGemini = selectTightest(geminiQuotas);
         if (targetGemini) {
             const pct = Math.round(targetGemini.remaining);
             const color = getQuotaColor(targetGemini.remaining);
@@ -402,7 +415,7 @@ function refreshStatusBar() {
 
         // Antigravity IDE - Claude / GPT Models
         const claudeGptQuotas = latestQuotaData.antigravity.quotas.filter(q => (q.label.startsWith('Claude') || q.label.startsWith('GPT')) && isPercentQuota(q));
-        const targetClaudeGpt = selectQuota(claudeGptQuotas);
+        const targetClaudeGpt = selectTightest(claudeGptQuotas);
         if (targetClaudeGpt) {
             const pct = Math.round(targetClaudeGpt.remaining);
             const color = getQuotaColor(targetClaudeGpt.remaining);

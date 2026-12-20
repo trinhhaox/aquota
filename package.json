@@ -2,7 +2,7 @@
   "name": "aquota",
   "displayName": "Aquota",
   "description": "Real-time AI Quota Monitor for Antigravity IDE, Claude Code, and OpenAI Codex.",
-  "version": "2.2.4",
+  "version": "2.2.6",
   "publisher": "BiViPi",
   "author": {
     "name": "BiViPi",
@@ -112,7 +112,7 @@
             "worst"
           ],
           "default": "5-hour",
-          "description": "Which quota window to prioritize on the Status Bar (5-hour session, 7-day weekly, or worst)."
+          "description": "Which quota window to prioritize on the Status Bar (5-hour session, 7-day weekly, or worst). Antigravity always shows its tightest window."
         },
         "sqm.claude.usagePeriod": {
           "type": "string",
@@ -136,7 +136,8 @@
     "vscode:prepublish": "npm run build",
     "build": "node ./esbuild.js",
     "watch": "node ./esbuild.js --watch",
-    "package": "vsce package"
+    "package": "vsce package",
+    "test": "node --experimental-strip-types --test test/*.test.ts"
   },
   "devDependencies": {
     "@types/vscode": "^1.96.0",

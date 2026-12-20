@@ -30,6 +30,7 @@ const TRANSLATIONS = {
         left: 'còn lại',
         fiveHourLimit: 'Hạn mức 5 giờ còn lại',
         weeklyLimit: 'Hạn mức tuần còn lại',
+        limitNotApplicable: 'Đã hết hạn mức tuần nên hạn mức 5 giờ tạm thời không áp dụng.',
         activeModelLabel: 'Mô hình hoạt động',
         codexSessionQuota: 'Hạn mức phiên làm việc OpenAI Codex.',
         codexFullyRefreshed: 'Hạn mức đã được làm mới hoàn toàn.',
@@ -84,6 +85,7 @@ const TRANSLATIONS = {
         left: 'left',
         fiveHourLimit: 'Five Hour Limit Remaining',
         weeklyLimit: 'Weekly Limit Remaining',
+        limitNotApplicable: 'Weekly limit is used up, so the 5-hour limit does not currently apply.',
         activeModelLabel: 'Active Model',
         codexSessionQuota: 'OpenAI Codex session quota.',
         codexFullyRefreshed: 'Rate limit is currently fully refreshed.',
@@ -322,7 +324,7 @@ function renderLimitGroup(group, subtitle, icon) {
         
         let statRightHtml = '';
         if (item.displayValue !== undefined && item.displayValue !== '') {
-            const isMuted = item.displayValue === 'Unavailable' || item.displayValue === 'Offline' || item.displayValue === 'Ngoại tuyến';
+            const isMuted = item.displayValue === 'Unavailable' || item.displayValue === 'N/A' || item.displayValue === 'Offline' || item.displayValue === 'Ngoại tuyến';
             statRightHtml = `
                 <div class="limit-stat">
                     <span class="limit-badge-value${isMuted ? ' muted' : ''}">${escapeHtml(item.displayValue)}</span>
@@ -352,6 +354,8 @@ function renderLimitGroup(group, subtitle, icon) {
         else if (item.label === 'Active Model') displayLabel = t('activeModelLabel');
 
         let displayDesc = item.description || '';
+        if (item.notApplicable && item.displayValue === 'N/A') displayDesc = t('limitNotApplicable');
+        else if (item.resetTime !== undefined) displayDesc = describeUsage(item.remaining, formatSessionResetText(item.resetTime, item.absResetTime));
         if (displayDesc === 'OpenAI Codex session quota.') displayDesc = t('codexSessionQuota');
         else if (displayDesc === 'Quota is fully refreshed.' || displayDesc === 'Rate limit is currently fully refreshed.') displayDesc = t('codexFullyRefreshed');
         else if (displayDesc === 'Current model selected for OpenAI Codex CLI sessions.') displayDesc = t('codexModelDesc');
@@ -406,6 +410,12 @@ function isPercentQuota(q) {
     return q.displayValue === undefined || String(q.displayValue).endsWith('%');
 }
 
+function describeUsage(remaining, reset) {
+    if (remaining === 100) return t('fullLimit', { reset });
+    if (remaining === 0) return t('hitLimit', { reset });
+    return t('usedSome', { reset });
+}
+
 function renderServiceGroup(serviceKey, status) {
     if (!status) return '';
 
@@ -444,14 +454,7 @@ function renderServiceGroup(serviceKey, status) {
         const isSession = q.label.includes('Session') || q.label.includes('5hr');
         const defaultName = isSession ? t('fiveHourLimit') : (q.label.includes('Weekly') || q.label.includes('7day') ? t('weeklyLimit') : q.label);
         
-        let desc = '';
-        if (q.remaining === 100) {
-            desc = t('fullLimit', { reset: timeFormatted });
-        } else if (q.remaining === 0) {
-            desc = t('hitLimit', { reset: timeFormatted });
-        } else {
-            desc = t('usedSome', { reset: timeFormatted });
-        }
+        const desc = describeUsage(q.remaining, timeFormatted);
 
         return {
             label: defaultName,

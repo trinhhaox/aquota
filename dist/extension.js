@@ -47,6 +47,47 @@ var fs2 = __toESM(require("fs"));
 var os2 = __toESM(require("os"));
 var path2 = __toESM(require("path"));
 
+// src/antigravity-quota-summary.ts
+function shortGroupName(displayName) {
+  if (/^gemini/i.test(displayName)) return "Gemini";
+  if (/claude|gpt/i.test(displayName)) return "Claude & GPT";
+  return displayName.replace(/\s+models$/i, "");
+}
+function groupModels(description) {
+  const list = description?.match(/:\s*(.+)$/s)?.[1];
+  return list ? list.split(",").map((m) => m.trim()).filter(Boolean) : [];
+}
+function applyQuotaSummary(status, summary, formatReset) {
+  const quotas = [];
+  const limitGroups = [];
+  for (const group of summary.response?.groups ?? []) {
+    const title = group.displayName || "Models";
+    const name = shortGroupName(title);
+    const models = groupModels(group.description).map((m) => m.replace(/^(Claude|Gemini)\s+/i, "")).join(", ");
+    const items = [];
+    for (const bucket of group.buckets ?? []) {
+      const isWeekly = bucket.window === "weekly";
+      const is5h = bucket.window === "5h";
+      const windowName = isWeekly ? "Weekly" : is5h ? "Session (5h)" : bucket.displayName || bucket.window || "Limit";
+      const label = `${name} ${windowName}`;
+      const itemLabel = isWeekly ? "Weekly Limit Remaining" : is5h ? "Five Hour Limit Remaining" : windowName;
+      if (bucket.disabled) {
+        quotas.push({ label, remaining: 0, resetTime: "", displayValue: "N/A" });
+        items.push({ label: itemLabel, remaining: 0, description: "", displayValue: "N/A", notApplicable: true });
+        continue;
+      }
+      const remaining = Math.max(0, Math.min(100, (bucket.remainingFraction ?? 0) * 100));
+      const { resetTime, absResetTime } = formatReset(bucket.resetTime);
+      quotas.push({ label, remaining, resetTime, absResetTime, style: isWeekly ? models : void 0 });
+      items.push({ label: itemLabel, remaining: Math.round(remaining), description: "", resetTime, absResetTime });
+    }
+    if (items.length > 0) {
+      limitGroups.push({ id: `antigravity-${name}`, title, infoTooltip: group.description, items });
+    }
+  }
+  return limitGroups.length > 0 ? { ...status, quotas, limitGroups } : null;
+}
+
 // src/codex-rate-limits.ts
 var fs = __toESM(require("fs"));
 var path = __toESM(require("path"));
@@ -194,6 +235,7 @@ async function execWithTimeout(command, timeoutMs = 8e3) {
   });
 }
 var API_PATH = "/exa.language_server_pb.LanguageServerService/GetUserStatus";
+var QUOTA_SUMMARY_PATH = "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary";
 var CLAUDE_NON_MODEL_WINDOWS = /* @__PURE__ */ new Set(["oauth_apps", "cowork"]);
 function extractClaudeModelWindows(usageData) {
   if (!usageData || typeof usageData !== "object") return [];
@@ -209,6 +251,7 @@ function extractClaudeModelWindows(usageData) {
 var QuotaService = class {
   serverInfo = null;
   discovering = null;
+  lastQuotaSummary = null;
   cachedClaude = null;
   claudeLastFetch = 0;
   claudeNextRetry = 0;
@@ -437,6 +480,43 @@ var QuotaService = class {
     if (this.discovering) return this.discovering;
     this.discovering = (async () => {
       try {
+        const home = os2.homedir();
+        const daemonDirs = [
+          path2.join(home, ".gemini", "antigravity", "daemon"),
+          path2.join(home, ".gemini", "antigravity-ide", "daemon"),
+          path2.join(home, ".gemini", "daemon")
+        ];
+        for (const dir of daemonDirs) {
+          if (!fs2.existsSync(dir)) continue;
+          let files = fs2.readdirSync(dir).filter((f) => f.startsWith("hub_") && f.endsWith(".json"));
+          files.sort((a, b) => {
+            try {
+              return fs2.statSync(path2.join(dir, b)).mtimeMs - fs2.statSync(path2.join(dir, a)).mtimeMs;
+            } catch {
+              return 0;
+            }
+          });
+          for (const file of files) {
+            try {
+              const fullPath = path2.join(dir, file);
+              const content = JSON.parse(fs2.readFileSync(fullPath, "utf8"));
+              const port = Number(content.httpPort);
+              const token = String(content.csrfToken || "");
+              if (!port || !token) continue;
+              if (await this.testConnection(port, token)) {
+                this.serverInfo = { port, token };
+                this.log(`Antigravity local server discovered via daemon file (${file}) on port ${port}`);
+                return true;
+              }
+            } catch (e) {
+              this.log(`Failed checking daemon file ${file}: ${e?.message}`);
+            }
+          }
+        }
+      } catch (e) {
+        this.log(`Daemon directory scan failed: ${e?.message}`);
+      }
+      try {
         let stdout = "";
         if (process.platform === "win32") {
           const command = `powershell -ExecutionPolicy Bypass -NoProfile -Command "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'csrf_token' } | Select-Object ProcessId, CommandLine | ConvertTo-Json -Compress"`;
@@ -487,11 +567,11 @@ var QuotaService = class {
         const detail = e?.code === 1 && !e?.stderr ? "no process matching csrf_token" : e?.message || String(e);
         this.log(`Antigravity discovery failed: ${detail}`);
         console.error("[SQM] Discovery failed:", e);
-      } finally {
-        this.discovering = null;
       }
       return false;
-    })();
+    })().finally(() => {
+      this.discovering = null;
+    });
     return this.discovering;
   }
   async getListeningPorts(pid) {
@@ -630,47 +710,58 @@ var QuotaService = class {
       if (!found) return null;
     }
     try {
-      const options = {
-        hostname: "127.0.0.1",
-        port: this.serverInfo.port,
-        path: API_PATH,
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Codeium-Csrf-Token": this.serverInfo.token,
-          "Connect-Protocol-Version": "1"
-        },
-        timeout: 5e3
-      };
-      return await new Promise((resolve, reject) => {
-        const req = http.request(options, (res) => {
-          let data = "";
-          res.on("data", (chunk) => data += chunk);
-          res.on("end", () => {
-            if (res.statusCode === 200) {
-              try {
-                resolve(this.parseResponse(JSON.parse(data)));
-              } catch (e) {
-                reject(e);
-              }
-            } else {
-              reject(new Error(`HTTP ${res.statusCode}`));
-            }
-          });
-        });
-        req.on("error", reject);
-        req.on("timeout", () => {
-          req.destroy();
-          reject(new Error("Timeout"));
-        });
-        req.write(JSON.stringify({ wrapper_data: {} }));
-        req.end();
-      });
+      const status = this.parseResponse(await this.callLocalServer(API_PATH));
+      return await this.withQuotaSummary(status);
     } catch (e) {
       this.log(`fetchStatus failed (${e?.message}), resetting server info`);
       this.serverInfo = null;
       return null;
     }
+  }
+  callLocalServer(apiPath) {
+    const { port, token } = this.serverInfo;
+    return new Promise((resolve, reject) => {
+      const req = http.request({
+        hostname: "127.0.0.1",
+        port,
+        path: apiPath,
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Codeium-Csrf-Token": token,
+          "Connect-Protocol-Version": "1"
+        },
+        timeout: 5e3
+      }, (res) => {
+        let data = "";
+        res.on("data", (chunk) => data += chunk);
+        res.on("end", () => {
+          if (res.statusCode !== 200) return reject(new Error(`HTTP ${res.statusCode}`));
+          try {
+            resolve(JSON.parse(data));
+          } catch (e) {
+            reject(e);
+          }
+        });
+      });
+      req.on("error", reject);
+      req.on("timeout", () => {
+        req.destroy();
+        reject(new Error("Timeout"));
+      });
+      req.write(JSON.stringify({ wrapper_data: {} }));
+      req.end();
+    });
+  }
+  async withQuotaSummary(status) {
+    try {
+      this.lastQuotaSummary = await this.callLocalServer(QUOTA_SUMMARY_PATH);
+    } catch (e) {
+      const fallback = this.lastQuotaSummary ? "last known summary" : "per-model quota (weekly limit not visible)";
+      this.log(`Quota summary failed (${e?.message}), using ${fallback}`);
+    }
+    if (!this.lastQuotaSummary) return status;
+    return applyQuotaSummary(status, this.lastQuotaSummary, (raw) => this.formatResetTimeValue(raw)) ?? status;
   }
   parseResponse(resp) {
     const user = resp.userStatus;
@@ -1466,9 +1557,9 @@ function buildTooltipSVG(data) {
       if (!isPercent) {
         const infoHeight = 24;
         const val = q.displayValue || "";
-        const valColor = val === "Unavailable" || val.startsWith("Offline") ? "#94A3B8" : val.startsWith("Error") ? "#F59E0B" : "#69F0AE";
+        const valColor = val === "Unavailable" || val === "N/A" || val.startsWith("Offline") ? "#94A3B8" : val.startsWith("Error") ? "#F59E0B" : "#69F0AE";
         contentHtml += `<rect x="${padding}" y="${currentY}" width="${width - padding * 2}" height="${infoHeight - 4}" rx="5" fill="#FFFFFF" fill-opacity="0.03" stroke="#FFFFFF" stroke-opacity="0.04" stroke-width="0.8"/>`;
-        contentHtml += `<text x="${padding + 8}" y="${currentY + 13.5}" font-family="system-ui, -apple-system, sans-serif" font-size="9" font-weight="600" fill="#94A3B8">${escapeXml(cleanName)}</text>`;
+        contentHtml += `<text x="${padding + 8}" y="${currentY + 13.5}" font-family="system-ui, -apple-system, sans-serif" font-size="9" font-weight="600" fill="#94A3B8">${escapeXml(cleanName.replace(/ Session \(5h\)$/, " \xB7 5h"))}</text>`;
         contentHtml += `<text x="${width - padding - 8}" y="${currentY + 13.5}" text-anchor="end" font-family="ui-monospace, SFMono-Regular, monospace" font-size="9.5" font-weight="700" fill="${valColor}">${escapeXml(val)}</text>`;
         currentY += infoHeight;
       } else {
@@ -1478,15 +1569,20 @@ function buildTooltipSVG(data) {
         const fillWidth = Math.max(2.5, pct / 100 * trackWidth);
         let displayName = cleanName;
         let subLabel = q.style && q.style !== "fluid" ? q.style : "";
-        if (displayName.includes("Session")) {
+        if (displayName.startsWith("Session")) {
           displayName = "Session";
           if (!subLabel) subLabel = "5h window";
-        } else if (displayName.includes("Weekly")) {
+        } else if (displayName.startsWith("Weekly")) {
           displayName = "Weekly";
           if (!subLabel) subLabel = "7d window";
         } else if (displayName.endsWith("(7day)")) {
           displayName = displayName.replace(/\s*\(7day\)$/, "");
           if (!subLabel) subLabel = "7d window";
+        } else if (displayName.endsWith(" Session (5h)")) {
+          displayName = displayName.replace(/ Session \(5h\)$/, " \xB7 5h");
+          if (!subLabel) subLabel = "5h window";
+        } else if (displayName.endsWith(" Weekly")) {
+          displayName = displayName.replace(/ Weekly$/, " \xB7 Weekly");
         }
         contentHtml += `<rect x="${padding}" y="${currentY}" width="${cardWidth}" height="${cardHeight - 4}" rx="6" fill="#FFFFFF" fill-opacity="0.025" stroke="#FFFFFF" stroke-opacity="0.05" stroke-width="0.8"/>`;
         contentHtml += `<circle cx="${padding + 8}" cy="${currentY + 10.5}" r="2.5" fill="${color.hex}"/>`;
@@ -1510,7 +1606,7 @@ function buildTooltipSVG(data) {
     currentY += 4;
   };
   if (data.antigravity?.quotas && data.antigravity.quotas.length > 0) {
-    const pooled = groupSharedPools(data.antigravity.quotas);
+    const pooled = data.antigravity.limitGroups?.length ? data.antigravity.quotas : groupSharedPools(data.antigravity.quotas);
     renderGroupSection("ANTIGRAVITY IDE", pooled, "#38BDF8");
   } else if (data.antigravity?.error) {
     renderGroupSection("ANTIGRAVITY IDE", [{
@@ -1544,6 +1640,7 @@ function refreshStatusBar() {
   if (!latestQuotaData) return;
   const segments = [];
   const period = vscode5.workspace.getConfiguration("sqm").get("statusBar.usagePeriod") || "5-hour";
+  const selectTightest = (quotasList) => quotasList.length ? quotasList.reduce((a, b) => b.remaining < a.remaining ? b : a) : void 0;
   const selectQuota = (quotasList) => {
     if (!quotasList || quotasList.length === 0) return void 0;
     if (period === "5-hour") {
@@ -1553,11 +1650,11 @@ function refreshStatusBar() {
       const sevenDay = quotasList.find((q) => q.label.includes("7day") || q.label.includes("7-Day") || q.label.includes("Weekly"));
       if (sevenDay) return sevenDay;
     }
-    return quotasList.reduce((a, b) => b.remaining < a.remaining ? b : a);
+    return selectTightest(quotasList);
   };
   if (latestQuotaData.antigravity?.quotas) {
     const geminiQuotas = latestQuotaData.antigravity.quotas.filter((q) => q.label.startsWith("Gemini") && isPercentQuota(q));
-    const targetGemini = selectQuota(geminiQuotas);
+    const targetGemini = selectTightest(geminiQuotas);
     if (targetGemini) {
       const pct = Math.round(targetGemini.remaining);
       const color = getQuotaColor(targetGemini.remaining);
@@ -1571,7 +1668,7 @@ function refreshStatusBar() {
       });
     }
     const claudeGptQuotas = latestQuotaData.antigravity.quotas.filter((q) => (q.label.startsWith("Claude") || q.label.startsWith("GPT")) && isPercentQuota(q));
-    const targetClaudeGpt = selectQuota(claudeGptQuotas);
+    const targetClaudeGpt = selectTightest(claudeGptQuotas);
     if (targetClaudeGpt) {
       const pct = Math.round(targetClaudeGpt.remaining);
       const color = getQuotaColor(targetClaudeGpt.remaining);

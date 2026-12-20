@@ -7,6 +7,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { QuotaInfo, UserStatus, DashboardData } from './types';
+import { applyQuotaSummary, QuotaSummaryResponse } from './antigravity-quota-summary';
 import { readCodexRateLimits } from './codex-rate-limits';
 
 export { QuotaInfo, UserStatus, DashboardData };
@@ -35,6 +36,7 @@ async function execWithTimeout(command: string, timeoutMs: number = 8000): Promi
 }
 
 const API_PATH = '/exa.language_server_pb.LanguageServerService/GetUserStatus';
+const QUOTA_SUMMARY_PATH = '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary';
 
 // seven_day_* keys in /api/oauth/usage that are not per-model limits.
 const CLAUDE_NON_MODEL_WINDOWS = new Set(['oauth_apps', 'cowork']);
@@ -58,6 +60,7 @@ export class QuotaService {
     private serverInfo: { port: number, token: string } | null = null;
     private discovering: Promise<boolean> | null = null;
 
+    private lastQuotaSummary: QuotaSummaryResponse | null = null;
     private cachedClaude: UserStatus | null = null;
     private claudeLastFetch: number = 0;
     private claudeNextRetry: number = 0; // earliest retry time after a transient failure
@@ -314,6 +317,50 @@ export class QuotaService {
         if (this.discovering) return this.discovering;
 
         this.discovering = (async () => {
+            // Priority 1: Check daemon hub JSON files created by Antigravity IDE (e.g. ~/.gemini/antigravity/daemon/hub_*.json)
+            try {
+                const home = os.homedir();
+                const daemonDirs = [
+                    path.join(home, '.gemini', 'antigravity', 'daemon'),
+                    path.join(home, '.gemini', 'antigravity-ide', 'daemon'),
+                    path.join(home, '.gemini', 'daemon')
+                ];
+
+                for (const dir of daemonDirs) {
+                    if (!fs.existsSync(dir)) continue;
+                    let files = fs.readdirSync(dir).filter(f => f.startsWith('hub_') && f.endsWith('.json'));
+                    // Sort newer files first by modification time
+                    files.sort((a, b) => {
+                        try {
+                            return fs.statSync(path.join(dir, b)).mtimeMs - fs.statSync(path.join(dir, a)).mtimeMs;
+                        } catch {
+                            return 0;
+                        }
+                    });
+
+                    for (const file of files) {
+                        try {
+                            const fullPath = path.join(dir, file);
+                            const content = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
+                            const port = Number(content.httpPort);
+                            const token = String(content.csrfToken || '');
+                            if (!port || !token) continue;
+
+                            if (await this.testConnection(port, token)) {
+                                this.serverInfo = { port, token };
+                                this.log(`Antigravity local server discovered via daemon file (${file}) on port ${port}`);
+                                return true;
+                            }
+                        } catch (e: any) {
+                            this.log(`Failed checking daemon file ${file}: ${e?.message}`);
+                        }
+                    }
+                }
+            } catch (e: any) {
+                this.log(`Daemon directory scan failed: ${e?.message}`);
+            }
+
+            // Priority 2: Fallback to process scanning (for older Antigravity versions)
             try {
                 let stdout = "";
                 if (process.platform === 'win32') {
@@ -371,11 +418,9 @@ export class QuotaService {
                 const detail = e?.code === 1 && !e?.stderr ? 'no process matching csrf_token' : (e?.message || String(e));
                 this.log(`Antigravity discovery failed: ${detail}`);
                 console.error('[SQM] Discovery failed:', e);
-            } finally {
-                this.discovering = null;
             }
             return false;
-        })();
+        })().finally(() => { this.discovering = null; });
 
         return this.discovering;
     }
@@ -528,33 +573,8 @@ export class QuotaService {
         }
 
         try {
-            const options = {
-                hostname: '127.0.0.1', port: this.serverInfo!.port, path: API_PATH, method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'X-Codeium-Csrf-Token': this.serverInfo!.token,
-                    'Connect-Protocol-Version': '1'
-                },
-                timeout: 5000
-            };
-
-            // Await here so network failures hit the catch below — otherwise a
-            // rejected promise escapes to fetchDashboard() and the sidebar hangs.
-            return await new Promise<UserStatus>((resolve, reject) => {
-                const req = http.request(options, (res) => {
-                    let data = '';
-                    res.on('data', chunk => data += chunk);
-                    res.on('end', () => {
-                        if (res.statusCode === 200) {
-                            try { resolve(this.parseResponse(JSON.parse(data))); } catch (e) { reject(e); }
-                        } else { reject(new Error(`HTTP ${res.statusCode}`)); }
-                    });
-                });
-                req.on('error', reject);
-                req.on('timeout', () => { req.destroy(); reject(new Error('Timeout')); });
-                req.write(JSON.stringify({ wrapper_data: {} }));
-                req.end();
-            });
+            const status = this.parseResponse(await this.callLocalServer(API_PATH));
+            return await this.withQuotaSummary(status);
         } catch (e: any) {
             // Server likely restarted on a new port — drop cached info so the
             // next refresh re-discovers instead of failing forever.
@@ -562,6 +582,45 @@ export class QuotaService {
             this.serverInfo = null;
             return null;
         }
+    }
+
+    private callLocalServer(apiPath: string): Promise<any> {
+        const { port, token } = this.serverInfo!;
+        return new Promise((resolve, reject) => {
+            const req = http.request({
+                hostname: '127.0.0.1', port, path: apiPath, method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-Codeium-Csrf-Token': token,
+                    'Connect-Protocol-Version': '1'
+                },
+                timeout: 5000
+            }, (res) => {
+                let data = '';
+                res.on('data', chunk => data += chunk);
+                res.on('end', () => {
+                    if (res.statusCode !== 200) return reject(new Error(`HTTP ${res.statusCode}`));
+                    try { resolve(JSON.parse(data)); } catch (e) { reject(e); }
+                });
+            });
+            req.on('error', reject);
+            req.on('timeout', () => { req.destroy(); reject(new Error('Timeout')); });
+            req.write(JSON.stringify({ wrapper_data: {} }));
+            req.end();
+        });
+    }
+
+    private async withQuotaSummary(status: UserStatus): Promise<UserStatus> {
+        try {
+            this.lastQuotaSummary = await this.callLocalServer(QUOTA_SUMMARY_PATH);
+        } catch (e: any) {
+            // Older IDE versions lack this endpoint; on a transient failure the last
+            // summary is still more accurate than the per-model numbers.
+            const fallback = this.lastQuotaSummary ? 'last known summary' : 'per-model quota (weekly limit not visible)';
+            this.log(`Quota summary failed (${e?.message}), using ${fallback}`);
+        }
+        if (!this.lastQuotaSummary) return status;
+        return applyQuotaSummary(status, this.lastQuotaSummary, raw => this.formatResetTimeValue(raw)) ?? status;
     }
 
     private parseResponse(resp: any): UserStatus {

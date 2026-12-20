@@ -3,6 +3,9 @@ export interface LimitItem {
     remaining: number;
     description: string;
     resetTimeText?: string;
+    /** When set, the webview builds a localized description from the reset time. */
+    resetTime?: string;
+    absResetTime?: string;
     notApplicable?: boolean;
     displayValue?: string;
 }
